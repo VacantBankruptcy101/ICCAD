@@ -1,0 +1,12 @@
+# Optional LLM-fallback configuration.
+# Copy to config.yaml and run:  python3 cada0001_alpha.py -config config.yaml
+# API keys are read from the environment (OPENAI_API_KEY / ANTHROPIC_API_KEY).
+# Never put a real API key in this file or commit config.yaml to git.
+provider: openai          # or: anthropic
+openai:
+  model: gpt-4o-mini
+anthropic:
+  model: claude-haiku-4-5
+generation:
+  temperature: 0.2
+  max_output_tokens: 4096

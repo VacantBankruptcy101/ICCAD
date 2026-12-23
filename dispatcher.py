@@ -263,6 +263,10 @@ class ToolDispatcher:
             return err
         ff1 = args.get("ff1", "")
         ff2 = args.get("ff2", "")
+        for ff in (ff1, ff2):
+            g = self.netlist.gates.get(ff)
+            if g is None or not g.is_dff():
+                return f"'{ff}' is not a flip-flop in the current design."
         same, clk1, clk2 = ana.same_clock_domain(self.netlist, ff1, ff2)
         if same:
             return f"Yes, '{ff1}' and '{ff2}' are in the same clock domain (clock: '{clk1}')."
@@ -273,7 +277,9 @@ class ToolDispatcher:
         err = self._require_design()
         if err:
             return err
-        gtype = args.get("gate_type", "buf")
+        gtype = str(args.get("gate_type", "buf")).lower()
+        gtype = {"buffer": "buf", "buffers": "buf", "inverter": "not",
+                 "inverters": "not"}.get(gtype, gtype)
         pattern = args.get("name_pattern")
         gates = ana.find_gates_matching(self.netlist, gtype, pattern)
         if not gates:
@@ -307,8 +313,14 @@ class ToolDispatcher:
         if err:
             return err
         pattern = args.get("name_pattern", "")
-        new_type = args.get("new_type", "and")
+        new_type = str(args.get("new_type", "and")).lower()
         extra_input = args.get("extra_input", "")
+        if not pattern:
+            return "Which buffers? Please give a name pattern for the buf gates to replace."
+        if not extra_input:
+            return "What net should drive the new gate's second input?"
+        if _resolve(self.netlist, extra_input) is None and "'" not in extra_input:
+            return f"Extra input net '{extra_input}' not found in design."
         count, names = tr.replace_buffers_with_gate(self.netlist, pattern, new_type, extra_input)
         if count == 0:
             return f"No buf gates found with name containing '{pattern}'."
@@ -360,13 +372,17 @@ class ToolDispatcher:
         err = self._require_design()
         if err:
             return err
-        old_type = args.get("old_type", "")
-        new_types = args.get("new_types", [])
+        old_type = str(args.get("old_type", "")).lower()
+        new_types = [str(t).lower() for t in args.get("new_types", [])]
         cone_out_raw = args.get("cone_output")
         cone_out = _resolve(self.netlist, cone_out_raw) if cone_out_raw else None
         count, names = tr.replace_gate_type(self.netlist, old_type, new_types, cone_out)
         if count == 0:
-            return f"No '{old_type}' gates found" + (f" in cone of '{cone_out}'" if cone_out else "") + "."
+            if old_type in new_types:
+                return f"'{old_type}' is already an allowed type; nothing to replace."
+            return (f"No '{old_type}' gates could be replaced with {new_types}"
+                    + (f" in cone of '{cone_out}'" if cone_out else "")
+                    + " (none present, or no equivalent decomposition from those types).")
         scope_desc = f" in cone of '{cone_out}'" if cone_out else ""
         return f"Replaced {count} '{old_type}' gate(s){scope_desc} with equivalent logic using {new_types}."
 

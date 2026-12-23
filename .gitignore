@@ -1,0 +1,5 @@
+config.yaml
+*.log
+__pycache__/
+.venv/
+examples/sample_out.v

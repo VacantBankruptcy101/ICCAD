@@ -16,14 +16,26 @@ import yaml
 # LLM API Client
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_config(config_path: str) -> Dict:
+def load_config(config_path: Optional[str] = None) -> Dict:
+    """Load YAML config. No config (or an empty one) means heuristic-only
+    mode: the local interpreter handles requests and no API key is needed.
+    API keys should come from the OPENAI_API_KEY / ANTHROPIC_API_KEY
+    environment variables, never from a committed config file."""
+    if not config_path:
+        return {}
     with open(config_path) as f:
-        return yaml.safe_load(f)
+        return yaml.safe_load(f) or {}
 
 
 def call_llm(config: Dict, messages: List[Dict], system: str = "") -> str:
     """Call configured LLM and return text response."""
     provider = config.get("provider", "openai")
+    env_key = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
+    cfg = config.get(provider, {}) if isinstance(config.get(provider), dict) else {}
+    if not (os.environ.get(env_key) or cfg.get("api_key")):
+        return (f"LLM_ERROR: no {provider} API key configured. Set the "
+                f"{env_key} environment variable to enable the LLM fallback; "
+                "heuristic-handled requests work without one.")
 
     if provider == "anthropic":
         return _call_anthropic(config, messages, system)
@@ -36,7 +48,7 @@ def _call_openai(config: Dict, messages: List[Dict], system: str) -> str:
     import urllib.error
 
     cfg = config.get("openai", {})
-    api_key = cfg.get("api_key", os.environ.get("OPENAI_API_KEY", ""))
+    api_key = os.environ.get("OPENAI_API_KEY") or cfg.get("api_key", "")
     model = cfg.get("model", "gpt-4o-mini")
     gen = config.get("generation", {})
     temperature = gen.get("temperature", 0.2)
@@ -66,7 +78,7 @@ def _call_openai(config: Dict, messages: List[Dict], system: str) -> str:
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 result = json.loads(resp.read())
-                return result["choices"][0]["message"]["content"]
+                return result["choices"][0]["message"].get("content") or ""
         except Exception as e:
             if attempt == 2:
                 return f"LLM_ERROR: {e}"
@@ -79,7 +91,7 @@ def _call_anthropic(config: Dict, messages: List[Dict], system: str) -> str:
     import urllib.error
 
     cfg = config.get("anthropic", {})
-    api_key = cfg.get("api_key", os.environ.get("ANTHROPIC_API_KEY", ""))
+    api_key = os.environ.get("ANTHROPIC_API_KEY") or cfg.get("api_key", "")
     model = cfg.get("model", "claude-haiku-4-5")
     gen = config.get("generation", {})
     temperature = gen.get("temperature", 0.2)
@@ -109,7 +121,7 @@ def _call_anthropic(config: Dict, messages: List[Dict], system: str) -> str:
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 result = json.loads(resp.read())
-                return result["content"][0]["text"]
+                return "".join(b.get("text", "") for b in result.get("content", []) if b.get("type") == "text")
         except Exception as e:
             if attempt == 2:
                 return f"LLM_ERROR: {e}"

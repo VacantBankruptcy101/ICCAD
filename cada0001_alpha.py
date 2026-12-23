@@ -4,7 +4,11 @@ cada0001_alpha — ICCAD 2026 Contest Problem A
 LLM-Assisted Netlist Exploration and Transformation System
 
 Usage:
-    ./cada0001_alpha -config <config_file_path>
+    python3 cada0001_alpha.py [-config <config_file_path>]
+
+Without a config the system runs in heuristic-only mode (no API key
+needed). With a config, set OPENAI_API_KEY or ANTHROPIC_API_KEY in the
+environment to enable the LLM fallback for novel phrasings.
 """
 from __future__ import annotations
 import argparse
@@ -12,7 +16,7 @@ import os
 import re
 import sys
 import traceback
-from typing import Optional
+from typing import Dict, Optional
 
 # Add current directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -22,7 +26,7 @@ from dispatcher import ToolDispatcher
 
 
 class ContestSystem:
-    def __init__(self, config_path: str):
+    def __init__(self, config_path: Optional[str] = None):
         self.config = load_config(config_path)
         self.agent = EDAAgent(self.config)
         self.dispatcher = ToolDispatcher()
@@ -104,6 +108,9 @@ class ContestSystem:
                 self.log_path = log_path
                 self._open_log(log_path)
                 self.agent.reset_conversation()
+                self.dispatcher = ToolDispatcher()
+                self._last_found_gate_type = None
+                self._last_found_pattern = None
                 return (
                     f'Acknowledged. Initialized testcase "{case_name}". '
                     f'All subsequent responses will be recorded to {log_path}.\n'
@@ -141,6 +148,18 @@ class ContestSystem:
         except Exception as e:
             return f"LLM interpretation error: {e}"
 
+        if tool_call.get("tool") == "set_testcase":
+            name = tool_call.get("name") or "case"
+            log_path = tool_call.get("log") or f"{name}.log"
+            self.case_name, self.log_path = name, log_path
+            self._open_log(log_path)
+            self.dispatcher = ToolDispatcher()
+            return (f'Acknowledged. Initialized testcase "{name}". '
+                    f'All subsequent responses will be recorded to {log_path}.\n'
+                    'Design state is empty and ready for commands.')
+        if tool_call.get("tool") == "unknown" and str(tool_call.get("raw", "")).startswith("LLM_ERROR"):
+            return ("I could not interpret that request locally, and the LLM "
+                    "fallback is unavailable. " + tool_call["raw"].removeprefix("LLM_ERROR: "))
         return self.dispatcher.dispatch(tool_call)
 
     def _local_interpret(self, request: str) -> Optional[Dict]:
@@ -153,8 +172,8 @@ class ContestSystem:
 
         # max depth / logic depth
         if re.search(r'\b(max(imum)?\s+logic\s+depth|logic\s+depth|maximum\s+depth)', rl):
-            from_m = re.search(r'from\s+(?:input\s+)?[\'"]?(\w+)[\'"]?', rl)
-            to_m = re.search(r'to\s+(?:output\s+)?[\'"]?(\w+)[\'"]?', rl)
+            from_m = re.search(r'from\s+(?:input\s+)?[\'"]?(\w+)[\'"]?', r, re.I)
+            to_m = re.search(r'to\s+(?:output\s+)?[\'"]?(\w+)[\'"]?', r, re.I)
             return {
                 "tool": "max_depth",
                 "from": from_m.group(1) if from_m else None,
@@ -163,9 +182,9 @@ class ContestSystem:
 
         # every path through
         if re.search(r'every\s+path', rl):
-            from_m = re.search(r'from\s+[\'"]?(\w+)[\'"]?', rl)
-            to_m = re.search(r'to\s+[\'"]?(\w+)[\'"]?', rl)
-            through_m = re.search(r'through\s+[\'"]?(\w+)[\'"]?', rl)
+            from_m = re.search(r'from\s+[\'"]?(\w+)[\'"]?', r, re.I)
+            to_m = re.search(r'to\s+[\'"]?(\w+)[\'"]?', r, re.I)
+            through_m = re.search(r'through\s+[\'"]?(\w+)[\'"]?', r, re.I)
             if from_m and to_m and through_m:
                 return {
                     "tool": "every_path_through",
@@ -176,9 +195,9 @@ class ContestSystem:
 
         # path exists / find a path
         if re.search(r'\b(path\s+from|find\s+a?\s*path)', rl):
-            from_m = re.search(r'from\s+(?:input\s+)?[\'"]?(\w+)[\'"]?', rl)
-            to_m = re.search(r'to\s+(?:output\s+)?[\'"]?(\w+)[\'"]?', rl)
-            excl_m = re.search(r'(?:not\s+pass\s+through|without|excluding)\s+[\'"]?(\w+)[\'"]?', rl)
+            from_m = re.search(r'from\s+(?:input\s+)?[\'"]?(\w+)[\'"]?', r, re.I)
+            to_m = re.search(r'to\s+(?:output\s+)?[\'"]?(\w+)[\'"]?', r, re.I)
+            excl_m = re.search(r'(?:not\s+pass\s+through|without|excluding)\s+[\'"]?(\w+)[\'"]?', r, re.I)
             if from_m and to_m:
                 return {
                     "tool": "path_exists",
@@ -190,7 +209,7 @@ class ContestSystem:
         # clock domain
         if 'clock domain' in rl or 'same clock' in rl:
             # Check if two specific FFs mentioned
-            words = re.findall(r'\b(dff\w*|\w*ff\w*)\b', rl)
+            words = re.findall(r'\b(dff\w*|\w*ff\w*)\b', r, re.I)
             ff_candidates = [w for w in words if re.match(r'[a-z]*ff\d*', w, re.I)]
             if len(ff_candidates) >= 2:
                 return {"tool": "same_clock", "ff1": ff_candidates[0], "ff2": ff_candidates[1]}
@@ -198,7 +217,7 @@ class ContestSystem:
 
         # cone info / gate count in cone
         if re.search(r'(logic\s+cone|fanin\s+cone|cone\s+of|gates?\s+in\s+the\s+cone)', rl):
-            net_m = re.search(r'(?:cone\s+of|for\s+output)\s+[\'"]?(\w+)[\'"]?', rl)
+            net_m = re.search(r'(?:cone\s+of|for\s+output)\s+[\'"]?(\w+)[\'"]?', r, re.I)
             if net_m:
                 return {"tool": "cone_info", "net": net_m.group(1)}
 
@@ -234,7 +253,7 @@ class ContestSystem:
                 pattern = pattern_m.group(1)
             else:
                 pattern = None
-            extra_m = re.search(r'(?:connect\s+(?:the\s+)?other\s+input\s+to|extra\s+input\s+is?)\s+[\'"]?(\w+)[\'"]?', rl)
+            extra_m = re.search(r'(?:connect\s+(?:the\s+)?other\s+input\s+to|extra\s+input\s+is?)\s+[\'"]?(\w+)[\'"]?', r, re.I)
             new_type_m = re.search(r'\b(and|or|nand|nor|xor|xnor)\b', rl)
             if pattern and extra_m:
                 return {
@@ -254,7 +273,7 @@ class ContestSystem:
 
         # fanout buffering
         if re.search(r'fanout\s+(greater|more|larger)', rl) or 'high-fanout' in rl:
-            net_m = re.search(r'(?:net|signal|wire)\s+[\'"]?(\w+)[\'"]?', rl)
+            net_m = re.search(r'(?:net|signal|wire)\s+[\'"]?(\w+)[\'"]?', r, re.I)
             fo_m = re.search(r'(?:greater|more)\s+than\s+(\d+)', rl)
             if net_m:
                 return {
@@ -324,7 +343,9 @@ class ContestSystem:
 
 def main():
     parser = argparse.ArgumentParser(description="ICCAD 2026 Contest Problem A — EDA Agent")
-    parser.add_argument("-config", required=True, help="Path to LLM configuration YAML file")
+    parser.add_argument("-config", "--config", default=None,
+                        help="Optional LLM configuration YAML file (see config.example.yaml). "
+                             "Omit for heuristic-only mode, which needs no API key.")
     args = parser.parse_args()
 
     system = ContestSystem(args.config)

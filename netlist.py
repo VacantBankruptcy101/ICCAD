@@ -150,14 +150,33 @@ def parse_verilog(text: str) -> Netlist:
     if m:
         nl.module_name = m.group(1)
 
-    # Find module body (between first ; and endmodule)
+    # Module header may use ANSI-style port declarations:
+    #   module m(input a, output [3:0] y);
+    # Capture the header port list as well as the body so both styles parse.
+    header_m = re.search(r'\bmodule\s+\w+\s*(?:#\s*\([^)]*\))?\s*(\((?:[^()]|\([^()]*\))*\))?\s*;', text, re.DOTALL)
+    header = header_m.group(1) if header_m and header_m.group(1) else ""
     body_m = re.search(r'\bmodule\b.*?;(.*?)\bendmodule\b', text, re.DOTALL)
     body = body_m.group(1) if body_m else text
+    if header:
+        # Turn "input a, output [3:0] y, b" into body-style declarations.
+        # A bare name inherits the previous direction (ANSI rule).
+        decls, last_kind, last_width = [], None, ""
+        for part in _split_ports(header.strip()[1:-1]):
+            part = part.strip()
+            if not part:
+                continue
+            km = re.match(r'(input|output|inout)\b\s*(?:wire|reg)?\s*(\[\d+\s*:\s*\d+\])?\s*(\w+)$', part)
+            if km:
+                last_kind, last_width = km.group(1), (km.group(2) or "")
+                decls.append(f"{last_kind} {last_width} {km.group(3)};")
+            elif last_kind and re.match(r'^\w+$', part):
+                decls.append(f"{last_kind} {last_width} {part};")
+        body = "\n".join(decls) + "\n" + body
 
     # Parse input/output/wire declarations
     # Match: input/output/wire [msb:lsb] name1, name2;
     decl_re = re.compile(
-        r'\b(input|output|wire|reg)\b\s*(?:\[(\d+)\s*:\s*(\d+)\])?\s*([\w\s,\[\]:]+?)\s*;',
+        r'\b(input|output|inout|wire|reg)\b\s*(?:wire|reg)?\s*(?:\[(\d+)\s*:\s*(\d+)\])?\s*([\w\s,\[\]:]+?)\s*;',
         re.DOTALL
     )
     for m in decl_re.finditer(body):
@@ -177,7 +196,7 @@ def parse_verilog(text: str) -> Netlist:
             if kind == 'input':
                 if nm not in nl.inputs:
                     nl.inputs.append(nm)
-            elif kind == 'output':
+            elif kind in ('output', 'inout'):
                 if nm not in nl.outputs:
                     nl.outputs.append(nm)
             else:
@@ -189,12 +208,16 @@ def parse_verilog(text: str) -> Netlist:
     # Also handles dff
     gate_types_pattern = '|'.join(PRIMITIVE_GATES | {'dff'})
     inst_re = re.compile(
-        rf'\b({gate_types_pattern})\s+(\w+)\s*\((.*?)\)\s*;',
+        rf'\b({gate_types_pattern})\b\s*(?:#\s*\([^)]*\)|#\s*[\d.]+)?\s*(\w+)?\s*\((.*?)\)\s*;',
         re.DOTALL
     )
+    unnamed = 0
     for m in inst_re.finditer(body):
         gtype = m.group(1)
         gname = m.group(2)
+        if not gname:  # unnamed primitive instance: and (y, a, b);
+            gname = f"U{gtype}_{unnamed}"
+            unnamed += 1
         port_str = m.group(3).strip()
 
         if gtype == 'dff':
@@ -204,6 +227,13 @@ def parse_verilog(text: str) -> Netlist:
 
         if gate:
             nl.gates[gname] = gate
+
+    # Simple continuous assignments: assign y = a;  (treated as a buffer)
+    for i, m in enumerate(re.finditer(r"\bassign\s+([\w\[\]]+)\s*=\s*([\w\[\]']+)\s*;", body)):
+        lhs, rhs = m.group(1), m.group(2)
+        if lhs not in [g.output for g in nl.gates.values()]:
+            nl.gates[f"Uassign_{i}"] = Gate(name=f"Uassign_{i}", gate_type='buf',
+                                            output=lhs, inputs=[rhs])
 
     return nl
 
@@ -222,17 +252,35 @@ def _parse_primitive_ports(name: str, gtype: str, port_str: str) -> Optional[Gat
 def _parse_dff_ports(name: str, port_str: str) -> Optional[Gate]:
     """DFF: named port connections .clk(), .rst_n(), .d(), .q()"""
     port_map = {}
-    named_re = re.compile(r'\.(\w+)\s*\(\s*(\S+?)\s*\)')
+    named_re = re.compile(r'\.(\w+)\s*\(\s*([^)]*?)\s*\)')
     for m in named_re.finditer(port_str):
         port_map[m.group(1)] = m.group(2)
+
+    if not port_map:
+        # Positional form: dff ff1 (q, d, clk, rst_n);  or (clk, rst_n, d, q)
+        ports = _split_ports(port_str)
+        if len(ports) >= 4:
+            # Heuristic: a port named like a clock is the clock.
+            clk_idx = next((i for i, p in enumerate(ports)
+                            if re.search(r'clk|clock', p, re.I)), None)
+            if clk_idx == 0:
+                clk, rst, d, q = ports[0], ports[1], ports[2], ports[3]
+            else:
+                q, d = ports[0], ports[1]
+                clk = ports[clk_idx] if clk_idx is not None else ports[2]
+                rst = next((p for i, p in enumerate(ports)
+                            if i not in (0, 1, clk_idx)), "1'b1")
+            return Gate(name=name, gate_type='dff', output=q, inputs=[clk, rst, d])
+        return None
 
     if 'q' not in port_map:
         return None
 
     output = port_map.get('q', '')
-    inputs = []
-    for p in ['clk', 'rst_n', 'd']:
-        inputs.append(port_map.get(p, "1'b0"))
+    clk = port_map.get('clk') or port_map.get('clock') or port_map.get('ck') or "1'b0"
+    rst = (port_map.get('rst_n') or port_map.get('reset_n') or
+           port_map.get('rst') or port_map.get('reset') or "1'b1")
+    inputs = [clk, rst, port_map.get('d', "1'b0")]
 
     return Gate(name=name, gate_type='dff', output=output, inputs=inputs)
 
@@ -268,12 +316,18 @@ def write_verilog(nl: Netlist, filepath: str):
     lines.append(f"// Generated by cada0001 EDA engine")
     lines.append(f"")
 
-    # Collect all internal wire nets
-    all_internal = set(nl.wires)
-    # Also add any net that is a gate output but not a primary port
+    # Collect all internal wire nets: declared wires, gate outputs, and any
+    # referenced net that is not a primary port (so the output never relies
+    # on implicit-net declaration). Bus bit-selects (a[3]) are not declared
+    # as scalar wires; their base bus is declared via its port/wire width.
+    ports = set(nl.inputs) | set(nl.outputs)
+    all_internal = {w for w in nl.wires if w not in ports}
     for g in nl.gates.values():
-        if g.output not in nl.inputs and g.output not in nl.outputs:
-            all_internal.add(g.output)
+        for net in [g.output] + list(g.inputs):
+            if net not in ports and '[' not in net and "'" not in net:
+                all_internal.add(net)
+    if not nl.module_name:
+        nl.module_name = "top"
 
     # Module header
     all_ports = nl.inputs + nl.outputs
@@ -302,18 +356,23 @@ def write_verilog(nl: Netlist, filepath: str):
 
     lines.append("")
 
-    # Wire declarations
+    # Wire declarations (preserve bus widths where known)
     if all_internal:
         for w in sorted(all_internal):
-            lines.append(f"    wire {w};")
+            width = nl.port_widths.get(w)
+            if width:
+                lines.append(f"    wire [{width[0]}:{width[1]}] {w};")
+            else:
+                lines.append(f"    wire {w};")
         lines.append("")
 
     # Gate instantiations
     for gname, g in nl.gates.items():
         if g.gate_type == 'dff':
+            ins = (list(g.inputs) + ["1'b0", "1'b1", "1'b0"])[:3]
             lines.append(
-                f"    dff {gname} (.clk({g.inputs[0]}), .rst_n({g.inputs[1]}), "
-                f".d({g.inputs[2]}), .q({g.output}));"
+                f"    dff {gname} (.clk({ins[0]}), .rst_n({ins[1]}), "
+                f".d({ins[2]}), .q({g.output}));"
             )
         else:
             port_list = ", ".join([g.output] + g.inputs)

@@ -1,0 +1,10 @@
+This is the beginning of testcase sample1, record responses to sample1.log
+Please read design from examples/sample.v
+What is the maximum logic depth?
+Is there a path from a to y?
+Does every path from a to y pass through n2?
+Find buffers whose name includes gc
+Replace the found buffers with an AND gate and connect the other input to en
+Remove dangling gates
+Report the clock domains
+Write the design to examples/sample_out.v

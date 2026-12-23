@@ -1,0 +1,3 @@
+#!/bin/sh
+# Entry-point wrapper: ./cada0001_alpha [-config config.yaml]
+exec python3 "$(dirname "$0")/cada0001_alpha.py" "$@"

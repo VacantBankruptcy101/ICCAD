@@ -22,14 +22,17 @@ def resolve_net(nl: Netlist, name: str) -> Optional[str]:
     # Match by gate name (return its output)
     if name in nl.gates:
         return nl.gates[name].output
-    # Fuzzy: case-insensitive
+    # Fuzzy: case-insensitive (ports, gate outputs, gate names)
     name_lower = name.lower()
-    for inp in nl.inputs:
-        if inp.lower() == name_lower:
-            return inp
-    for out in nl.outputs:
-        if out.lower() == name_lower:
-            return out
+    for cand in list(nl.inputs) + list(nl.outputs):
+        if cand.lower() == name_lower:
+            return cand
+    for g in nl.gates.values():
+        if g.output.lower() == name_lower:
+            return g.output
+    for gname, g in nl.gates.items():
+        if gname.lower() == name_lower:
+            return g.output
     return None
 
 
@@ -49,6 +52,8 @@ def find_cone(nl: Netlist, net: str) -> Set[str]:
             g = nl.gates.get(gate_name)
             if g:
                 cone.add(gate_name)
+                if g.is_dff():
+                    continue  # flip-flop is a combinational cut point
                 for inp in g.inputs:
                     if inp not in visited:
                         stack.append(inp)
@@ -121,14 +126,31 @@ def compute_logic_depth(nl: Netlist, from_net: Optional[str] = None, to_net: Opt
         gate_pred[gname] = best_pred
         depth[g.output] = max_d + 1
 
-    if from_net and to_net:
-        # specific path
-        to_gate = drv.get(to_net)
-        if to_gate is None or to_gate in ("PI", "CONST"):
+    if from_net:
+        # Depth measured from from_net: longest combinational path that
+        # starts at from_net (relative depth, from_net itself is level 0).
+        rel: Dict[str, int] = {from_net: 0}
+        rel_pred: Dict[str, Optional[str]] = {}
+        for gname in topo:
+            g = comb_gates[gname]
+            cand = [(rel[inp], inp) for inp in g.inputs if inp in rel]
+            if cand:
+                best = max(cand)
+                rel[g.output] = best[0] + 1
+                rel_pred[gname] = drv.get(best[1])
+        if to_net:
+            if to_net == from_net:
+                return 0, []
+            to_gate = drv.get(to_net)
+            if to_net not in rel or not to_gate or to_gate in ("PI", "CONST"):
+                return 0, []
+            return rel[to_net], _reconstruct_path(rel_pred, to_gate, from_net, nl)
+        targets = [o for o in nl.outputs if o in rel]
+        if not targets:
             return 0, []
-        d = gate_depth.get(to_gate, 0)
-        path = _reconstruct_path(gate_pred, to_gate, from_net, nl)
-        return d, path
+        best_net = max(targets, key=lambda o: rel[o])
+        bg = drv.get(best_net)
+        return rel[best_net], (_reconstruct_path(rel_pred, bg, from_net, nl) if bg in comb_gates else [])
 
     # Find maximum across requested outputs (or all outputs)
     target_nets = [to_net] if to_net else nl.outputs
@@ -185,11 +207,10 @@ def path_exists(nl: Netlist, from_net: str, to_net: str, exclude: Optional[str] 
             continue
         visited.add(net)
 
+        if net == exclude and net != from_net:
+            continue
         if net == to_net and net != from_net:
             return True, path
-
-        if net == exclude:
-            continue
 
         consumers = fo.get(net, [])
         for gname in consumers:
@@ -208,13 +229,17 @@ def every_path_passes_through(nl: Netlist, from_net: str, to_net: str, through_n
     Returns True if EVERY combinational path from from_net to to_net passes through through_net.
     Also returns a counterexample path if False.
     """
+    if through_net in (from_net, to_net):
+        exists, _ = path_exists(nl, from_net, to_net)
+        return exists, []
     # Check if a path exists that bypasses through_net
     exists_without, counterex = path_exists(nl, from_net, to_net, exclude=through_net)
     if exists_without:
         return False, counterex
     # Also check that at least one path exists (going through through_net)
     exists_through, _ = path_exists(nl, from_net, through_net)
-    if not exists_through:
+    exists_onward, _ = path_exists(nl, through_net, to_net)
+    if not (exists_through and exists_onward):
         return False, []
     return True, []
 
@@ -333,3 +358,7 @@ def verify_output_condition(nl: Netlist, output_net: str, condition: str) -> Dic
                        f"Logic cone of '{output_net}' contains {len(cone)} gates. "
                        f"Structural analysis cannot conclusively verify the condition: {condition}"
     }
+
+
+# Name used by the dispatcher and the LLM tool spec.
+verify_condition = verify_output_condition

@@ -4,59 +4,52 @@ Supports: buffer insertion, gate replacement, cone optimization,
           dead gate removal, fanout balancing, logic resynthesis
 """
 from __future__ import annotations
-import re
-import copy
-from typing import Dict, List, Optional, Set, Tuple, Any
+import math
+from typing import Dict, List, Optional, Set, Tuple
 
-from netlist import Netlist, Gate, PRIMITIVE_GATES, ONE_INPUT_GATES, TWO_INPUT_GATES
+from netlist import Netlist, Gate
 from analysis import find_cone, compute_logic_depth, dangling_gates, find_gates_matching
 
 
-def _fresh_name(nl: Netlist, prefix: str) -> str:
-    """Generate a unique gate/wire name."""
-    existing = set(nl.gates.keys()) | set(nl.wires) | set(nl.inputs) | set(nl.outputs)
+def _fresh_name(nl: Netlist, prefix: str, extra: Optional[Set[str]] = None) -> str:
+    """Generate a name that collides with no gate, net, or port."""
+    existing = (set(nl.gates) | set(nl.wires) | set(nl.inputs) | set(nl.outputs)
+                | nl.all_nets() | (extra or set()))
     i = 0
-    while True:
-        name = f"{prefix}{i}"
-        if name not in existing:
-            return name
+    while f"{prefix}{i}" in existing:
         i += 1
+    return f"{prefix}{i}"
+
+
+def _add_wire(nl: Netlist, net: str) -> None:
+    if net not in nl.wires and net not in nl.inputs and net not in nl.outputs:
+        nl.wires.append(net)
 
 
 def insert_gate_before(nl: Netlist, target_gate_name: str, new_type: str,
-                        extra_input: str) -> Tuple[bool, str]:
-    """
-    Replace gate 'target_gate_name' (must be buf or not) with 'new_type' gate
-    that has the original input + extra_input, preserving output net.
-    Returns (success, message).
-    """
+                       extra_input: str) -> Tuple[bool, str]:
+    """Replace a buf gate with a 2-input gate (original input + extra_input),
+    preserving the output net and instance name."""
     g = nl.gates.get(target_gate_name)
     if not g:
         return False, f"Gate '{target_gate_name}' not found."
-
-    orig_input = g.inputs[0] if g.inputs else None
-    if orig_input is None:
+    if g.gate_type != 'buf':
+        return False, (f"Gate '{target_gate_name}' is a {g.gate_type}, not a buf; "
+                       "refusing to change its function.")
+    if new_type not in ("and", "or", "nand", "nor", "xor", "xnor"):
+        return False, f"'{new_type}' is not a supported 2-input gate type."
+    if not g.inputs:
         return False, f"Gate '{target_gate_name}' has no inputs."
-
-    new_gate = Gate(
-        name=target_gate_name,  # keep same instance name
-        gate_type=new_type,
-        output=g.output,
-        inputs=[orig_input, extra_input]
-    )
-    nl.gates[target_gate_name] = new_gate
-    return True, f"Replaced {g.gate_type} '{target_gate_name}' with {new_type}."
+    nl.gates[target_gate_name] = Gate(name=target_gate_name, gate_type=new_type,
+                                      output=g.output, inputs=[g.inputs[0], extra_input])
+    return True, f"Replaced buf '{target_gate_name}' with {new_type}."
 
 
 def replace_buffers_with_gate(nl: Netlist, name_pattern: str, new_type: str,
-                               extra_input: str) -> Tuple[int, List[str]]:
-    """
-    Find all buf gates whose name contains name_pattern, replace each with new_type.
-    Returns (count_replaced, list_of_instance_names).
-    """
-    targets = find_gates_matching(nl, 'buf', name_pattern)
+                              extra_input: str) -> Tuple[int, List[str]]:
+    """Replace every buf whose name contains name_pattern with new_type."""
     replaced = []
-    for g in targets:
+    for g in find_gates_matching(nl, 'buf', name_pattern):
         ok, _ = insert_gate_before(nl, g.name, new_type, extra_input)
         if ok:
             replaced.append(g.name)
@@ -66,344 +59,285 @@ def replace_buffers_with_gate(nl: Netlist, name_pattern: str, new_type: str,
 def remove_dangling_gates(nl: Netlist) -> Tuple[int, List[str]]:
     """Remove all gates not contributing to any primary output."""
     dangle = dangling_gates(nl)
-    # Also remove wires driven by dangling gates
-    removed_nets: Set[str] = set()
+    removed_nets = set()
     for gname in dangle:
-        g = nl.gates.pop(gname)
-        removed_nets.add(g.output)
-    # Clean up wires
+        removed_nets.add(nl.gates.pop(gname).output)
     nl.wires = [w for w in nl.wires if w not in removed_nets]
-    return len(dangle), list(dangle)
+    return len(dangle), sorted(dangle)
+
+
+# ── Gate-type decomposition ──────────────────────────────────────────────────
+# Each recipe builds the old function from the allowed gate types only.
+# Inputs a, b (b == a for 1-input gates); output net is preserved.
+
+def _decompose(nl: Netlist, g: Gate, allowed: Set[str],
+               reserved: Set[str]) -> List[Gate]:
+    a = g.inputs[0] if g.inputs else "1'b0"
+    b = g.inputs[1] if len(g.inputs) > 1 else a
+    out, t = g.output, g.gate_type
+    gates: List[Gate] = []
+
+    def fresh(prefix: str) -> str:
+        name = _fresh_name(nl, prefix, reserved)
+        reserved.add(name)
+        return name
+
+    def make(gtype: str, output: str, ins: List[str]) -> str:
+        gates.append(Gate(name=fresh(f"U{gtype}_"), gate_type=gtype,
+                          output=output, inputs=ins))
+        _add_wire(nl, output)
+        return output
+
+    def tmp(prefix: str) -> str:
+        net = fresh(prefix)
+        _add_wire(nl, net)
+        return net
+
+    if t in allowed:
+        return []
+    # Direct equivalents
+    if t == 'buf' and 'not' in allowed:
+        n = tmp("n_inv_"); make('not', n, [a]); make('not', out, [n]); return gates
+    if t == 'not' and 'nand' in allowed:
+        make('nand', out, [a, a]); return gates
+    if t == 'not' and 'nor' in allowed:
+        make('nor', out, [a, a]); return gates
+    if t == 'and' and {'nand', 'not'} <= allowed:
+        n = tmp("n_nand_"); make('nand', n, [a, b]); make('not', out, [n]); return gates
+    if t == 'or' and {'nor', 'not'} <= allowed:
+        n = tmp("n_nor_"); make('nor', n, [a, b]); make('not', out, [n]); return gates
+    if t == 'or' and {'nand', 'not'} <= allowed:
+        na, nb = tmp("n_nota_"), tmp("n_notb_")
+        make('not', na, [a]); make('not', nb, [b]); make('nand', out, [na, nb]); return gates
+    if t == 'and' and {'nor', 'not'} <= allowed:
+        na, nb = tmp("n_nota_"), tmp("n_notb_")
+        make('not', na, [a]); make('not', nb, [b]); make('nor', out, [na, nb]); return gates
+    if t == 'nand' and {'and', 'not'} <= allowed:
+        n = tmp("n_and_"); make('and', n, [a, b]); make('not', out, [n]); return gates
+    if t == 'nor' and {'or', 'not'} <= allowed:
+        n = tmp("n_or_"); make('or', n, [a, b]); make('not', out, [n]); return gates
+    if t == 'xor' and 'nand' in allowed:  # classic 4-NAND XOR
+        n1 = tmp("n_x1_"); make('nand', n1, [a, b])
+        n2 = tmp("n_x2_"); make('nand', n2, [a, n1])
+        n3 = tmp("n_x3_"); make('nand', n3, [b, n1])
+        make('nand', out, [n2, n3]); return gates
+    if t == 'xnor' and {'xor', 'not'} <= allowed:
+        n = tmp("n_xor_"); make('xor', n, [a, b]); make('not', out, [n]); return gates
+    if t == 'xor' and {'xnor', 'not'} <= allowed:
+        n = tmp("n_xnor_"); make('xnor', n, [a, b]); make('not', out, [n]); return gates
+    return []
 
 
 def replace_gate_type(nl: Netlist, old_type: str, new_types: List[str],
-                       cone_output: Optional[str] = None) -> Tuple[int, List[str]]:
-    """
-    Replace all gates of old_type with equivalent logic using new_types gates.
-    Supports: OR->NAND+NOT, AND->NAND+NOT, NOR->OR+NOT, etc.
-    cone_output: if given, only within that output's cone.
-    """
-    scope: Optional[Set[str]] = None
-    if cone_output:
-        scope = find_cone(nl, cone_output)
-
-    replaced = []
-    # We may need to add new gates, so collect modifications
-    to_add: Dict[str, Gate] = {}
-    to_remove: Set[str] = set()
-
+                      cone_output: Optional[str] = None) -> Tuple[int, List[str]]:
+    """Replace gates of old_type with equivalent logic from new_types.
+    Optionally restricted to the fanin cone of cone_output."""
+    allowed = {t.lower() for t in new_types}
+    scope = find_cone(nl, cone_output) if cone_output else None
+    reserved: Set[str] = set()
+    replaced, to_add = [], {}
     for gname, g in list(nl.gates.items()):
-        if g.gate_type != old_type:
+        if g.gate_type != old_type or (scope is not None and gname not in scope):
             continue
-        if scope is not None and gname not in scope:
-            continue
-
-        new_gates = _decompose_gate(nl, g, new_types, to_add)
+        new_gates = _decompose(nl, g, allowed, reserved)
         if new_gates:
-            to_remove.add(gname)
             replaced.append(gname)
             for ng in new_gates:
                 to_add[ng.name] = ng
-
-    for gname in to_remove:
+    for gname in replaced:
         del nl.gates[gname]
     nl.gates.update(to_add)
     return len(replaced), replaced
 
 
-def _decompose_gate(nl: Netlist, g: Gate, allowed_types: List[str],
-                     existing_new: Dict[str, Gate]) -> List[Gate]:
-    """Decompose gate g into equivalent gates using only allowed_types."""
-    # OR using NAND: a | b = nand(not a, not b)
-    # OR using NOR+NOT: a | b = not(nor(a,b))
-    # AND using NAND: a & b = not(nand(a,b))
-    # NOT using NAND: not a = nand(a,a)
-    # XOR using NAND: 4-NAND construction
-
-    a, b = (g.inputs[0], g.inputs[1]) if len(g.inputs) >= 2 else (g.inputs[0], g.inputs[0])
-
-    def fresh(prefix: str) -> str:
-        existing = set(nl.gates.keys()) | set(nl.wires) | set(existing_new.keys())
-        i = 0
-        while True:
-            nm = f"{prefix}_{i}"
-            if nm not in existing:
-                existing.add(nm)
-                return nm
-            i += 1
-
-    def make(gtype: str, out: str, ins: List[str]) -> Gate:
-        # add wire for intermediate
-        if out not in nl.outputs and out not in nl.inputs:
-            if out not in nl.wires:
-                nl.wires.append(out)
-        return Gate(name=fresh(f"U_{gtype}"), gate_type=gtype, output=out, inputs=ins)
-
-    gtype = g.gate_type
-    out = g.output
-    new_gates: List[Gate] = []
-
-    if 'nand' in allowed_types and 'not' in allowed_types:
-        if gtype == 'or':
-            # a|b = nand(not(a), not(b))
-            na = fresh("n_nota"); nb = fresh("n_notb")
-            nl.wires.extend([na, nb])
-            ng1 = Gate(fresh(f"Unot"), 'not', na, [a])
-            ng2 = Gate(fresh(f"Unot"), 'not', nb, [b])
-            ng3 = Gate(fresh(f"Unand"), 'nand', out, [na, nb])
-            return [ng1, ng2, ng3]
-        elif gtype == 'and':
-            tmp = fresh("n_nand")
-            nl.wires.append(tmp)
-            ng1 = Gate(fresh("Unand"), 'nand', tmp, [a, b])
-            ng2 = Gate(fresh("Unot"), 'not', out, [tmp])
-            return [ng1, ng2]
-        elif gtype == 'nor':
-            tmp = fresh("n_or")
-            nl.wires.append(tmp)
-            na = fresh("n_nota"); nb = fresh("n_notb")
-            nl.wires.extend([na, nb])
-            ng1 = Gate(fresh("Unot"), 'not', na, [a])
-            ng2 = Gate(fresh("Unot"), 'not', nb, [b])
-            ng3 = Gate(fresh("Unand"), 'nand', tmp, [na, nb])
-            ng4 = Gate(fresh("Unot"), 'not', out, [tmp])
-            return [ng1, ng2, ng3, ng4]
-
-    if 'nor' in allowed_types and 'not' in allowed_types:
-        if gtype == 'or':
-            tmp = fresh("n_nor")
-            nl.wires.append(tmp)
-            ng1 = Gate(fresh("Unor"), 'nor', tmp, [a, b])
-            ng2 = Gate(fresh("Unot"), 'not', out, [tmp])
-            return [ng1, ng2]
-
-    return []  # unsupported decomposition
-
+# ── Fanout buffering ─────────────────────────────────────────────────────────
 
 def insert_buffer_for_fanout(nl: Netlist, net: str, max_fanout: int) -> Tuple[int, List[str]]:
-    """
-    Insert buffer tree on net so that no gate has fanout > max_fanout.
-    Returns (buffers_inserted, list_of_new_gate_names).
-    """
-    fo = nl.fanout_map()
-    consumers = fo.get(net, [])
-    if len(consumers) <= max_fanout:
+    """Insert a buffer tree on `net` so no net drives more than max_fanout
+    gate inputs. Returns (buffers_inserted, new_gate_names)."""
+    if max_fanout < 2:
+        # A buffer tree with branching factor 1 can never reach >1 load.
+        raise ValueError("max_fanout must be at least 2 to insert a buffer tree")
+    consumers = nl.fanout_map().get(net, [])
+    # Count input pins, not gates: a gate using net twice is two loads.
+    loads = [(gname, i) for gname in consumers
+             for i, inp in enumerate(nl.gates[gname].inputs) if inp == net]
+    if len(loads) <= max_fanout:
         return 0, []
 
     inserted: List[str] = []
-    # Create buffer groups
-    remaining = list(consumers)
-    current_net = net
 
-    while len(remaining) > max_fanout:
-        # Create a buffer to drive first max_fanout consumers
-        chunk = remaining[:max_fanout - 1]
-        remaining = remaining[max_fanout - 1:]
-        buf_out = _fresh_name(nl, f"_fo_buf_{net}_")
-        buf_name = _fresh_name(nl, f"Ufo_buf_")
-        nl.wires.append(buf_out)
-        nl.gates[buf_name] = Gate(name=buf_name, gate_type='buf', output=buf_out, inputs=[current_net])
-        inserted.append(buf_name)
-        # Reconnect chunk consumers to buf_out
-        for gname in chunk:
-            g = nl.gates[gname]
-            nl.gates[gname] = Gate(
-                name=g.name, gate_type=g.gate_type, output=g.output,
-                inputs=[buf_out if inp == current_net else inp for inp in g.inputs]
-            )
+    def drive(source: str, pins: List[Tuple[str, int]]) -> None:
+        """Drive `pins` from `source`, inserting buffers as needed so that
+        `source` itself drives at most max_fanout pins."""
+        if len(pins) <= max_fanout:
+            for gname, idx in pins:
+                g = nl.gates[gname]
+                ins = list(g.inputs); ins[idx] = source
+                nl.gates[gname] = Gate(g.name, g.gate_type, g.output, ins)
+            return
+        # Groups of at most max_fanout pins, each behind its own buffer;
+        # drive_groups adds a tree level if there are too many groups for
+        # `source` to drive directly.
+        groups = [pins[i:i + max_fanout] for i in range(0, len(pins), max_fanout)]
+        drive_groups(source, groups)
 
+    def drive_groups(source: str, groups: List[List[Tuple[str, int]]]) -> None:
+        if len(groups) <= max_fanout:
+            for group in groups:
+                buf_out = _fresh_name(nl, f"_fo_{net}_"); _add_wire(nl, buf_out)
+                buf_name = _fresh_name(nl, "Ufo_buf_")
+                nl.gates[buf_name] = Gate(buf_name, 'buf', buf_out, [source])
+                inserted.append(buf_name)
+                drive(buf_out, group)
+            return
+        # More groups than source can drive: add a level of buffers.
+        per = math.ceil(len(groups) / max_fanout)
+        chunks = [groups[i:i + per] for i in range(0, len(groups), per)]
+        for chunk in chunks:
+            buf_out = _fresh_name(nl, f"_fo_{net}_"); _add_wire(nl, buf_out)
+            buf_name = _fresh_name(nl, "Ufo_buf_")
+            nl.gates[buf_name] = Gate(buf_name, 'buf', buf_out, [source])
+            inserted.append(buf_name)
+            drive_groups(buf_out, chunk)
+
+    drive(net, loads)
     return len(inserted), inserted
 
 
+# ── Depth balancing / optimization ───────────────────────────────────────────
+
 def balance_depth(nl: Netlist, source_net: str, targets: List[str]) -> Tuple[int, List[str]]:
-    """
-    Add buffer stages so all paths from source_net to each target in targets
-    have the same depth (minimal buffer insertion).
-    """
-    from analysis import compute_logic_depth
-    depths = {}
-    for t in targets:
-        d, _ = compute_logic_depth(nl, source_net, t)
-        depths[t] = d
-
-    max_d = max(depths.values()) if depths else 0
+    """Pad shallower target paths with buffer chains so every target has the
+    same logic depth from source_net. Buffers are inserted on the target net
+    itself (driver output renamed, chain drives the original net), which
+    raises that target's depth by exactly the deficit."""
+    depths = {t: compute_logic_depth(nl, source_net, t)[0] for t in targets}
+    if not depths:
+        return 0, []
+    max_d = max(depths.values())
     inserted: List[str] = []
-
+    drv = nl.driver_map()
     for t, d in depths.items():
         deficit = max_d - d
         if deficit <= 0:
             continue
-        # Find the gate driving t and add buffers in a chain
-        drv = nl.driver_map()
-        cur_gate = drv.get(t)
-        if not cur_gate or cur_gate in ("PI", "CONST"):
+        driver = drv.get(t)
+        if not driver or driver in ("PI", "CONST") or driver not in nl.gates:
             continue
-        g = nl.gates.get(cur_gate)
-        if not g:
-            continue
-        # Insert 'deficit' buffers before the driving gate's input
-        prev_net = g.inputs[0]
+        g = nl.gates[driver]
+        prev = _fresh_name(nl, "_bal_src_"); _add_wire(nl, prev)
+        nl.gates[driver] = Gate(g.name, g.gate_type, prev, list(g.inputs))
         for i in range(deficit):
-            buf_out = _fresh_name(nl, f"_bal_")
-            buf_name = _fresh_name(nl, f"Ubal_")
-            nl.wires.append(buf_out)
-            nl.gates[buf_name] = Gate(name=buf_name, gate_type='buf', output=buf_out, inputs=[prev_net])
+            out_net = t if i == deficit - 1 else _fresh_name(nl, "_bal_")
+            _add_wire(nl, out_net)
+            buf_name = _fresh_name(nl, "Ubal_")
+            nl.gates[buf_name] = Gate(buf_name, 'buf', out_net, [prev])
             inserted.append(buf_name)
-            prev_net = buf_out
-        # Reconnect gate input
-        new_inputs = [prev_net if inp == g.inputs[0] else inp for inp in g.inputs]
-        nl.gates[cur_gate] = Gate(name=cur_gate, gate_type=g.gate_type, output=g.output, inputs=new_inputs)
-
+            prev = out_net
     return len(inserted), inserted
 
 
 def replace_inv_buf_pairs(nl: Netlist) -> Tuple[int, List[str]]:
-    """
-    Replace all (inverter -> buffer) pairs with a single inverter.
-    Returns (count, list of removed buffer names).
-    """
-    fo = nl.fanout_map()
-    drv = nl.driver_map()
+    """Replace inverter -> buffer pairs (inverter feeding only that buffer,
+    and its output not a primary output) with a single inverter."""
     removed = []
-
-    for gname, g in list(nl.gates.items()):
-        if g.gate_type != 'buf':
-            continue
-        inp_net = g.inputs[0] if g.inputs else None
-        if not inp_net:
-            continue
-        drv_gate_name = drv.get(inp_net)
-        if not drv_gate_name or drv_gate_name in ("PI", "CONST"):
-            continue
-        drv_gate = nl.gates.get(drv_gate_name)
-        if not drv_gate or drv_gate.gate_type != 'not':
-            continue
-        # Check inverter has only this buffer as consumer (fanout=1)
-        if len(fo.get(inp_net, [])) != 1:
-            continue
-
-        # Reconnect: buf's output net now driven by inverter directly
-        old_inv_output = inp_net
-        buf_output = g.output
-
-        # Change inverter's output to buf_output
-        nl.gates[drv_gate_name] = Gate(
-            name=drv_gate_name, gate_type='not',
-            output=buf_output, inputs=drv_gate.inputs
-        )
-        # Remove buffer
-        del nl.gates[gname]
-        if old_inv_output in nl.wires:
-            nl.wires.remove(old_inv_output)
-        removed.append(gname)
-
+    changed = True
+    while changed:
+        changed = False
+        fo, drv = nl.fanout_map(), nl.driver_map()
+        for gname, g in list(nl.gates.items()):
+            if g.gate_type != 'buf' or not g.inputs:
+                continue
+            inp_net = g.inputs[0]
+            if inp_net in nl.outputs or len(fo.get(inp_net, [])) != 1:
+                continue
+            drv_name = drv.get(inp_net)
+            drv_gate = nl.gates.get(drv_name) if drv_name else None
+            if not drv_gate or drv_gate.gate_type != 'not':
+                continue
+            nl.gates[drv_name] = Gate(drv_name, 'not', g.output, list(drv_gate.inputs))
+            del nl.gates[gname]
+            if inp_net in nl.wires:
+                nl.wires.remove(inp_net)
+            removed.append(gname)
+            changed = True
+            break
     return len(removed), removed
 
 
 def optimize_cone_depth(nl: Netlist, output_net: str, max_depth: int) -> Tuple[bool, str]:
-    """
-    Attempt to optimize the cone of output_net so depth <= max_depth.
-    Uses simple restructuring: balance AND/OR trees.
-    Returns (success, explanation).
-    """
-    from analysis import compute_logic_depth, find_cone
-    cone = find_cone(nl, output_net)
-    current_depth, path = compute_logic_depth(nl, to_net=output_net)
-
+    """Reduce cone depth by rebuilding associative gate trees (AND/OR/XOR
+    chains) as balanced binary trees. Old tree gates are removed."""
+    current_depth, _ = compute_logic_depth(nl, to_net=output_net)
     if current_depth <= max_depth:
         return True, f"Current depth {current_depth} already satisfies max_depth={max_depth}."
-
-    # Strategy: find the deepest chain and try to balance associative gates
-    explanation = _try_balance_cone(nl, output_net, max_depth)
+    # Repeat: balancing one tree can expose another.
+    for _ in range(20):
+        if not _balance_one_tree(nl, output_net):
+            break
+        if compute_logic_depth(nl, to_net=output_net)[0] <= max_depth:
+            break
     new_depth, _ = compute_logic_depth(nl, to_net=output_net)
-
     if new_depth <= max_depth:
-        return True, f"Optimized cone depth from {current_depth} to {new_depth}. {explanation}"
-    else:
-        return False, (f"Could not reduce depth to {max_depth} (achieved {new_depth}). "
-                       f"Deep structural restructuring required beyond current engine capability.")
+        return True, f"Optimized cone depth from {current_depth} to {new_depth}."
+    return False, (f"Could not reduce depth to {max_depth} (achieved {new_depth}). "
+                   "Further restructuring (e.g. technology mapping) would be required.")
 
 
-def _try_balance_cone(nl: Netlist, output_net: str, max_depth: int) -> str:
-    """
-    Simple balancing: find long chains of the same associative gate type and
-    reconstruct as a balanced tree.
-    """
-    from analysis import compute_logic_depth, find_cone
+def _balance_one_tree(nl: Netlist, output_net: str) -> bool:
     cone = find_cone(nl, output_net)
-    drv = nl.driver_map()
-    fo = nl.fanout_map()
+    drv, fo = nl.driver_map(), nl.fanout_map()
 
-    # Collect chains of same-type gates
-    def collect_leaves(net: str, gtype: str, visited: set) -> List[str]:
-        """Collect all leaf inputs of a tree of gtype gates."""
-        if net in visited:
-            return [net]
+    def collect(net: str, gtype: str, tree: Set[str]) -> List[str]:
         gn = drv.get(net)
-        if not gn or gn not in nl.gates:
+        g = nl.gates.get(gn) if gn else None
+        if (not g or g.gate_type != gtype or gn not in cone
+                or len(fo.get(net, [])) > 1 and net != output_net):
             return [net]
-        g = nl.gates[gn]
-        if g.gate_type != gtype or gn not in cone:
-            return [net]
-        # Check fanout - only optimize if single-output use
-        if len(fo.get(net, [])) > 1:
-            return [net]
-        visited.add(net)
-        leaves = []
+        tree.add(gn)
+        leaves: List[str] = []
         for inp in g.inputs:
-            leaves.extend(collect_leaves(inp, gtype, visited))
+            leaves.extend(collect(inp, gtype, tree))
         return leaves
 
-    changed = False
-    for gname in list(cone):
-        if gname not in nl.gates:
+    # Try the gate driving the output first, then other cone gates.
+    ordered = sorted(cone, key=lambda n: 0 if nl.gates[n].output == output_net else 1)
+    for gname in ordered:
+        g = nl.gates.get(gname)
+        if not g or g.gate_type not in ('and', 'or', 'xor'):
             continue
-        g = nl.gates[gname]
-        if g.gate_type not in ('and', 'or', 'nand', 'nor'):
+        tree: Set[str] = set()
+        leaves = collect(g.output, g.gate_type, tree)
+        if len(leaves) < 4:
             continue
-        # Collect the full tree
-        visited: Set[str] = set()
-        leaves = collect_leaves(g.output, g.gate_type, visited)
-        if len(leaves) < 4:  # only bother for trees with 4+ leaves
-            continue
-
-        # Remove old tree nodes
-        for old_gate in list(visited):
-            old_gn = drv.get(old_gate)
-            if old_gn and old_gn in nl.gates and old_gn in cone:
-                pass  # we'll rebuild
-
-        # Build balanced binary tree
-        _rebuild_balanced_tree(nl, leaves, g.gate_type, g.output)
-        changed = True
-        break  # one restructuring per call for safety
-
-    return "Applied balanced tree restructuring." if changed else "No restructuring applied."
+        balanced = math.ceil(math.log2(len(leaves)))
+        chain = len(tree)
+        if balanced >= chain:
+            continue  # already balanced enough; rebuilding gains nothing
+        out_net, gtype = g.output, g.gate_type
+        for old in tree:  # remove the old tree before rebuilding
+            old_net = nl.gates[old].output
+            del nl.gates[old]
+            if old_net != out_net and old_net in nl.wires:
+                nl.wires.remove(old_net)
+        _rebuild_balanced_tree(nl, leaves, gtype, out_net)
+        return True
+    return False
 
 
 def _rebuild_balanced_tree(nl: Netlist, leaves: List[str], gtype: str, final_output: str):
-    """Build a balanced binary tree of gtype gates driving final_output from leaves."""
-    if len(leaves) == 1:
-        # single input - use buf
-        buf_name = _fresh_name(nl, "Ubal_tree_")
-        nl.gates[buf_name] = Gate(name=buf_name, gate_type='buf', output=final_output, inputs=[leaves[0]])
-        return
-
     current = list(leaves)
-    level = 0
     while len(current) > 1:
-        next_level = []
+        nxt = []
         for i in range(0, len(current) - 1, 2):
-            a, b = current[i], current[i+1]
-            if i + 2 < len(current) or len(current) > 2:
-                out_net = _fresh_name(nl, f"_btree_{level}_")
-                nl.wires.append(out_net)
-            else:
-                out_net = final_output  # last gate drives the actual output
-            gname = _fresh_name(nl, f"Ubtree_")
-            nl.gates[gname] = Gate(name=gname, gate_type=gtype, output=out_net, inputs=[a, b])
-            next_level.append(out_net)
+            a, b = current[i], current[i + 1]
+            is_last = (len(current) == 2)
+            out_net = final_output if is_last else _fresh_name(nl, "_btree_")
+            _add_wire(nl, out_net)
+            gname = _fresh_name(nl, "Ubtree_")
+            nl.gates[gname] = Gate(gname, gtype, out_net, [a, b])
+            nxt.append(out_net)
         if len(current) % 2 == 1:
-            next_level.append(current[-1])
-        current = next_level
-        level += 1
+            nxt.append(current[-1])
+        current = nxt
